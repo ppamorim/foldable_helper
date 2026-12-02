@@ -1,15 +1,19 @@
 import Flutter
 import UIKit
+#if canImport(foldable_device_objc)
+import foldable_device_objc // SPM; CocoaPods builds the ObjC helper into this module.
+#endif
 
 /// iOS side of the `foldable_device` EventChannel (Android: FoldableDevicePlugin.kt).
 ///
-/// On iOS 27.1+ the hinge comes from `UIHingeInteraction` (posture/angle) and
-/// the fold / camera areas from `UIView.reservedRegions(kind:options:)`:
-///   - `.division`  = the fold. Apple: active only while partially open or
+/// On iOS 27.1+ (built with the 27.1+ SDK) posture/angle and the fold / camera
+/// areas come from `FDHingeSupport` (FoldableHinge.m), which keeps the iOS 27.1
+/// UIKit symbols out of Swift so the plugin compiles with older SDKs:
+///   - divisions  = the fold. Apple: active only while partially open or
 ///     closed, inactive (but still with a frame) when fully open.
-///   - `.occlusion` = areas covering content (e.g. the inner camera).
-/// Devices without a hinge (and older iOS) report not foldable with only
-/// `isLandscape` live. Re-emits on hinge changes, window resizes (rotation,
+///   - occlusions = areas covering content (e.g. the inner camera).
+/// Devices without a hinge (and older iOS or SDKs) report not foldable with
+/// only `isLandscape` live. Re-emits on hinge changes, window resizes (rotation,
 /// Split View) and reserved-region changes.
 public class FoldableDevicePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   public static func register(with registrar: FlutterPluginRegistrar) {
@@ -21,8 +25,9 @@ public class FoldableDevicePlugin: NSObject, FlutterPlugin, FlutterStreamHandler
   private var boundsObservation: NSKeyValueObservation?
   private var sceneObserver: NSObjectProtocol?
   private weak var window: UIWindow?
-  /// Latest `UIHinge` (typed `AnyObject` so the class still loads below iOS 27.1).
-  private var hinge: AnyObject?
+  /// Latest hinge posture; nil when there is no hinge.
+  private var hingeState: String?
+  private var hingeDegrees: CGFloat = 0
   private var hingeInteraction: UIInteraction?
   private var regionObserver: ReservedRegionObserverView?
   /// Cached hinge orientation — survives emits where the division region
@@ -64,17 +69,15 @@ public class FoldableDevicePlugin: NSObject, FlutterPlugin, FlutterStreamHandler
 
     self.window = window
 
-    if #available(iOS 27.1, *) {
-      // Called with the initial state, then on every hinge change;
-      // `hinge` is nil on devices without one.
-      let interaction = UIHingeInteraction { [weak self] _, update in
-        self?.hinge = update.hinge
-        #if DEBUG
-        NSLog("%@", "[Foldable] hinge update: \(update.hinge.map { "status=\($0.status.rawValue) angle=\($0.angle)rad" } ?? "no hinge")")
-        #endif
-        self?.emit()
-      }
-      window.addInteraction(interaction)
+    // nil when hinge support is unavailable (older SDK or iOS).
+    if let interaction = FDHingeSupport.addHingeInteraction(to: window, handler: { [weak self] state, degrees in
+      self?.hingeState = state
+      self?.hingeDegrees = degrees
+      #if DEBUG
+      NSLog("%@", "[Foldable] hinge update: \(state.map { "state=\($0) angle=\(degrees)deg" } ?? "no hinge")")
+      #endif
+      self?.emit()
+    }) {
       hingeInteraction = interaction
 
       // Regions can update after the hinge does, with no notification of
@@ -119,11 +122,10 @@ public class FoldableDevicePlugin: NSObject, FlutterPlugin, FlutterStreamHandler
     NSLog("%@", "[Foldable] emit: windowBounds=\(window.bounds) flutterBounds=\(bounds) orientation=\(orientation.rawValue) observerFrame=\(regionObserver?.frame ?? .zero)")
     #endif
 
-    if #available(iOS 27.1, *), let hinge = hinge as? UIHinge {
-      let degrees = hinge.angle * 180 / .pi
+    if let hingeState {
       event["isFoldableDevice"] = true
-      event["hingeAngle"] = degrees
-      event["state"] = Self.state(for: hinge.status, degrees: degrees)
+      event["hingeAngle"] = hingeDegrees
+      event["state"] = hingeState
 
       if let fold = regionObserver?.divisions.first {
         let r = Self.convert(fold.frame, from: regionObserver, to: flutterView, fallbackBounds: bounds)
@@ -168,18 +170,6 @@ public class FoldableDevicePlugin: NSObject, FlutterPlugin, FlutterStreamHandler
     let maxY = max(topLeft.y, bottomRight.y)
     return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
   }
-
-  /// Same values as the Android getStateFromAngle; the angle thresholds are
-  /// only the fallback for `.unknown`.
-  @available(iOS 27.1, *)
-  private static func state(for status: UIHinge.Status, degrees: CGFloat) -> String {
-    switch status {
-    case .closed: return "folded"
-    case .fullyOpen: return "unfolded"
-    case .partiallyOpen: return "halfOpened"
-    default: return degrees <= 0 ? "folded" : degrees >= 175 ? "unfolded" : "halfOpened"
-    }
-  }
 }
 
 /// Invisible, non-interactive full-window view that follows Apple's
@@ -187,16 +177,11 @@ public class FoldableDevicePlugin: NSObject, FlutterPlugin, FlutterStreamHandler
 /// updateConstraints() and runs it again when the regions change." Reading
 /// them here is the only change notification iOS offers.
 private final class ReservedRegionObserverView: UIView {
-  struct Region {
-    let frame: CGRect
-    let isActive: Bool
-  }
-
   var onRegionsChanged: (() -> Void)?
   /// Includes inactive regions — Apple: they still have a frame, so the
   /// layout can leave room for them and not jump when they activate.
-  private(set) var divisions: [Region] = []
-  private(set) var occlusions: [Region] = []
+  private(set) var divisions: [FDReservedRegion] = []
+  private(set) var occlusions: [FDReservedRegion] = []
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -210,12 +195,8 @@ private final class ReservedRegionObserverView: UIView {
   override class var requiresConstraintBasedLayout: Bool { true }
 
   override func updateConstraints() {
-    if #available(iOS 27.1, *) {
-      divisions = reservedRegions(kind: .division, options: .includeInactive)
-        .map { Region(frame: $0.frame, isActive: $0.isActive) }
-      occlusions = reservedRegions(kind: .occlusion, options: .includeInactive)
-        .map { Region(frame: $0.frame, isActive: $0.isActive) }
-    }
+    divisions = FDHingeSupport.divisions(in: self)
+    occlusions = FDHingeSupport.occlusions(in: self)
     super.updateConstraints()
     // Emit after the constraint pass instead of in the middle of it.
     DispatchQueue.main.async { [weak self] in self?.onRegionsChanged?() }

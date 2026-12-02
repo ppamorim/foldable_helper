@@ -12,6 +12,8 @@ let package = Package(
     ],
     dependencies: [],
     targets: [
-        .target(name: "foldable_device", dependencies: [])
+        .target(name: "foldable_device", dependencies: ["foldable_device_objc"]),
+        // ObjC helper holding the iOS 27.1 hinge calls behind an SDK-version #if.
+        .target(name: "foldable_device_objc", dependencies: [])
     ]
 )
