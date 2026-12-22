@@ -14,7 +14,9 @@ and angle) and UIView.reservedRegions (fold and camera) for the iPhone Duo.
   s.license          = { :type => 'MIT', :file => '../LICENSE' }
   s.author           = { 'Esmail Elmahdy' => 'esmailelmahdy2002@gmail.com' }
   s.source           = { :path => '.' }
-  s.source_files = 'foldable_device/Sources/foldable_device/**/*'
+  # Swift plugin + ObjC helper (FoldableHinge) in one module; SPM splits them into two targets.
+  s.source_files = 'foldable_device/Sources/**/*.{swift,h,m}'
+  s.public_header_files = 'foldable_device/Sources/foldable_device_objc/include/**/*.h'
   s.dependency 'Flutter'
   s.platform = :ios, '15.0'
 
